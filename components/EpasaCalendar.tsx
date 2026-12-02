@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useState, useCallback, useRef, useEffect } from 'react';
-import { subDays, addDays, subMonths, addMonths } from 'date-fns';
+import React, { useState, useCallback, useRef, useEffect, useDeferredValue } from 'react';
+import { subDays, addDays, subMonths, addMonths, startOfMonth, endOfMonth } from 'date-fns';
 import { Appointment, MIN_DATE, dateStrToLocal, EpasaSettings, DEFAULT_EPASA_SETTINGS } from './epasa/types';
 import { useEpasaData } from './epasa/useEpasaData';
 import { useEpasaInfiniteScroll } from './epasa/useEpasaInfiniteScroll';
@@ -26,6 +26,7 @@ export default function EpasaCalendar({ agendaId: _agendaId, initialLoredana = f
   const [selectedSlot, setSelectedSlot]                       = useState<{ date: string; time: string; operator?: string } | null>(null);
   const [editingAppointment, setEditingAppointment]           = useState<Appointment | null>(null);
   const [editMode, setEditMode]                               = useState(false);
+  const deferredEditMode                                    = useDeferredValue(editMode);
   const [selectedMonthlyOperator, setSelectedMonthlyOperator] = useState<string | null>(null);
   const [showLoredanaView, setShowLoredanaView]               = useState(initialLoredana);
   const [highlightedAppointmentId, setHighlightedAppointmentId] = useState<string | null>(null);
@@ -38,6 +39,15 @@ export default function EpasaCalendar({ agendaId: _agendaId, initialLoredana = f
       if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
     };
   }, []);
+
+  // Carica on-demand i mesi mancanti quando l'utente scorre o naviga fuori finestra
+  useEffect(() => {
+    if (scroll.viewMode === 'daily' && scroll.visibleDays.length > 0) {
+      data.ensureDateRangeLoaded(scroll.visibleDays[0], scroll.visibleDays[scroll.visibleDays.length - 1]);
+    } else if (scroll.viewMode === 'monthly') {
+      data.ensureDateRangeLoaded(startOfMonth(scroll.selectedDate), endOfMonth(scroll.selectedDate));
+    }
+  }, [scroll.viewMode, scroll.visibleDays, scroll.selectedDate, data.ensureDateRangeLoaded]);
 
   // Carica impostazioni da localStorage al montaggio
   useEffect(() => {
@@ -179,11 +189,12 @@ export default function EpasaCalendar({ agendaId: _agendaId, initialLoredana = f
             currentTimeSlots={data.currentTimeSlots}
             getTimeSlotsForDay={data.getTimeSlotsForDay}
             selectedSede={data.selectedSede}
-            editMode={editMode}
+            editMode={deferredEditMode}
             highlightedAppointmentId={highlightedAppointmentId}
             mileceEmptyStyle={settings.mileceEmptyStyle}
             rowHeightSetting={settings.rowHeight}
             showNoteTooltips={settings.showNoteTooltips}
+            appointmentsByDate={data.appointmentsByDate}
             getAppointmentsForSlot={data.getAppointmentsForSlot}
             isSedeOperatorDayClosed={data.isSedeOperatorDayClosed}
             isGiornoChiuso={data.isGiornoChiuso}

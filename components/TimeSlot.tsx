@@ -1,7 +1,7 @@
 'use client';
 
 import { MessageSquare, User } from 'lucide-react';
-import { useState, useRef, useCallback } from 'react';
+import { useState, useRef, useCallback, memo } from 'react';
 import ReactDOM from 'react-dom';
 import { Appuntamento } from '@/lib/types';
 import { TIME_SLOTS } from '@/utils/dateUtils';
@@ -95,9 +95,9 @@ function AppointmentCell({
         borderLeftStyle: 'solid',
         ...(isHighlighted ? { zIndex: 35 } : {}),
       }}
-      className={`appointment-cell px-2 cursor-move flex flex-col justify-center transition-all duration-700 ease-in-out ${
+      className={`appointment-cell px-2 cursor-move flex flex-col justify-center ${
         isHighlighted
-          ? 'bg-red-100/90 border-l-4 border-red-500 ring-2 ring-red-400/50 shadow-md scale-[1.015] z-30 relative'
+          ? 'bg-red-100/90 border-l-4 border-red-500 ring-2 ring-red-400/50 shadow-md scale-[1.015] z-30 relative transition-all duration-300'
           : ''
       } ${className}`}
     >
@@ -169,7 +169,7 @@ function AppointmentCell({
   );
 }
 
-export default function TimeSlot({
+const TimeSlot = memo(function TimeSlot({
   time,
   appointments = [],
   allDayAppointments = [],
@@ -332,4 +332,6 @@ export default function TimeSlot({
       </svg>
     </div>
   );
-}
+});
+
+export default TimeSlot;

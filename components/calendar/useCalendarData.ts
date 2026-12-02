@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { format, addDays, isWeekend } from 'date-fns';
+import { format, addDays, subDays, isWeekend } from 'date-fns';
 import { Appuntamento, Persona, Sede, PersonaSede } from '@/lib/types';
 import {
   getTimeSlotsForSede,
@@ -26,6 +26,8 @@ export function useCalendarData(agendaId: string = '730') {
   const sediRef            = useRef<Sede[]>([]);
   const sseReloadTimerRef  = useRef<NodeJS.Timeout | null>(null);
   const localMutationAtRef = useRef<number>(0);
+  const loadedRangeRef     = useRef<{ from: string; to: string } | null>(null);
+  const fetchingRangeRef   = useRef<boolean>(false);
 
   useEffect(() => { sediRef.current = sedi; }, [sedi]);
 
@@ -35,11 +37,16 @@ export function useCalendarData(agendaId: string = '730') {
 
   const loadData = useCallback(async () => {
     try {
+      const today = new Date();
+      const from = format(subDays(today, 60), 'yyyy-MM-dd');
+      const to   = format(addDays(today, 210), 'yyyy-MM-dd');
+      loadedRangeRef.current = { from, to };
+
       const [sediRes, personeRes, psRes, appRes] = await Promise.all([
         fetch('/api/sedi'),
         fetch('/api/persone'),
         fetch('/api/persona-sede'),
-        fetch('/api/appuntamenti'),
+        fetch(`/api/appuntamenti?from=${from}&to=${to}`),
       ]);
       const [sediData, personeData, psData, appData] = await Promise.all([
         sediRes.json(),
@@ -56,6 +63,42 @@ export function useCalendarData(agendaId: string = '730') {
     }
   }, []);
 
+  const ensureDateRangeLoaded = useCallback(async (minDate: Date, maxDate: Date) => {
+    const range = loadedRangeRef.current;
+    if (!range || fetchingRangeRef.current) return;
+    const minStr = format(minDate, 'yyyy-MM-dd');
+    const maxStr = format(maxDate, 'yyyy-MM-dd');
+    if (minStr >= range.from && maxStr <= range.to) return;
+
+    const newFrom = minStr < range.from ? format(subDays(minDate, 60), 'yyyy-MM-dd') : range.from;
+    const newTo   = maxStr > range.to   ? format(addDays(maxDate, 90), 'yyyy-MM-dd') : range.to;
+
+    fetchingRangeRef.current = true;
+    try {
+      const fetches: Promise<Appuntamento[]>[] = [];
+      if (newFrom < range.from) {
+        fetches.push(fetch(`/api/appuntamenti?from=${newFrom}&to=${range.from}`).then(r => r.json()));
+      }
+      if (newTo > range.to) {
+        fetches.push(fetch(`/api/appuntamenti?from=${range.to}&to=${newTo}`).then(r => r.json()));
+      }
+      const chunks = await Promise.all(fetches);
+      loadedRangeRef.current = { from: newFrom, to: newTo };
+      const incoming = chunks.flat().filter(Boolean);
+      if (incoming.length > 0) {
+        setAppointments(prev => {
+          const map = new Map<string, Appuntamento>();
+          for (const a of prev) map.set(a.id, a);
+          for (const a of incoming) map.set(a.id, a);
+          return Array.from(map.values());
+        });
+      }
+    } catch { /* ignore */ }
+    finally {
+      fetchingRangeRef.current = false;
+    }
+  }, []);
+
   // Initial load
   useEffect(() => {
     loadData();
@@ -69,7 +112,11 @@ export function useCalendarData(agendaId: string = '730') {
       if (sseReloadTimerRef.current) clearTimeout(sseReloadTimerRef.current);
       sseReloadTimerRef.current = setTimeout(async () => {
         try {
-          const res = await fetch('/api/appuntamenti');
+          const range = loadedRangeRef.current;
+          const url = range
+            ? `/api/appuntamenti?from=${range.from}&to=${range.to}`
+            : '/api/appuntamenti';
+          const res = await fetch(url);
           const data = await res.json();
           if (data) setAppointments(data);
           setRealtimeFlash(true);
@@ -124,17 +171,36 @@ export function useCalendarData(agendaId: string = '730') {
     return m;
   }, [persone]);
 
-  // Pre-index appointments by "${data}|${persona_id}" for selected sede
-  const appointmentsByDayPerson = useMemo(() => {
-    const map = new Map<string, Appuntamento[]>();
+  // Pre-index appointments by "${data}|${persona_id}" and by "${data}" for selected sede
+  const prevByDateRef = useRef<Map<string, Appuntamento[]>>(new Map());
+  const { appointmentsByDayPerson, appointmentsByDate } = useMemo(() => {
+    const byDayPerson = new Map<string, Appuntamento[]>();
+    const byDateRaw = new Map<string, Appuntamento[]>();
     for (const apt of appointments) {
       if (apt.sede_id !== selectedSedeId) continue;
       const key = `${apt.data}|${apt.persona_id}`;
-      const arr = map.get(key);
+      const arr = byDayPerson.get(key);
       if (arr) arr.push(apt);
-      else map.set(key, [apt]);
+      else byDayPerson.set(key, [apt]);
+
+      const dArr = byDateRaw.get(apt.data);
+      if (dArr) dArr.push(apt);
+      else byDateRaw.set(apt.data, [apt]);
     }
-    return map;
+
+    const byDate = new Map<string, Appuntamento[]>();
+    const prevMap = prevByDateRef.current;
+    byDateRaw.forEach((arr, dateKey) => {
+      const prevArr = prevMap.get(dateKey);
+      if (prevArr && prevArr.length === arr.length && prevArr.every((item, idx) => item === arr[idx])) {
+        byDate.set(dateKey, prevArr);
+      } else {
+        byDate.set(dateKey, arr);
+      }
+    });
+    prevByDateRef.current = byDate;
+
+    return { appointmentsByDayPerson: byDayPerson, appointmentsByDate: byDate };
   }, [appointments, selectedSedeId]);
 
   const sedePersone = useMemo(() => {
@@ -175,9 +241,9 @@ export function useCalendarData(agendaId: string = '730') {
   }, [isDayClosedForSede, getTimeSlotsForDay, appointmentsByDayPerson]);
 
   const getFreeSlots = useCallback((dateStr: string, personaId: string, day: Date): number => {
-    const occupied = appointments.filter(apt => apt.sede_id === selectedSedeId && apt.data === dateStr && apt.persona_id === personaId).length;
+    const occupied = (appointmentsByDayPerson.get(`${dateStr}|${personaId}`) ?? []).length;
     return Math.max(0, getTimeSlotsForDay(day).length - occupied);
-  }, [appointments, selectedSedeId, getTimeSlotsForDay]);
+  }, [appointmentsByDayPerson, getTimeSlotsForDay]);
 
   const getFirstAvailableDay = useCallback((personaId: string): string | null => {
     const today = new Date();
@@ -253,30 +319,27 @@ export function useCalendarData(agendaId: string = '730') {
 
   const handleEditModeSlotClick = useCallback(async (dateStr: string, slotLabel: string, personaId: string, day: Date) => {
     if (!selectedSedeId) return;
-    const realApts = appointments.filter(a =>
-      a.data === dateStr &&
-      a.sede_id === selectedSedeId &&
-      a.persona_id === personaId &&
+    const dayApts = appointmentsByDayPerson.get(`${dateStr}|${personaId}`) ?? [];
+    const covering = dayApts.filter(a =>
       slotLabel >= a.ora_inizio.substring(0, 5) &&
-      slotLabel < a.ora_fine.substring(0, 5) &&
-      (a.cliente ?? '').trim().toUpperCase() !== 'UFF CHIUSO'
+      slotLabel < a.ora_fine.substring(0, 5)
     );
+    const realApts = covering.filter(a => (a.cliente ?? '').trim().toUpperCase() !== 'UFF CHIUSO');
     if (realApts.length > 0) return;
 
-    const uffApts = getUffChiusoApts(dateStr, slotLabel, personaId);
+    const uffApts = covering.filter(a => (a.cliente ?? '').trim().toUpperCase() === 'UFF CHIUSO');
     if (uffApts.length > 0) {
-      const removedIds = uffApts.map(a => a.id);
+      const removedIds = new Set(uffApts.map(a => a.id));
       markLocalMutation();
-      setAppointments(prev => prev.filter(a => !removedIds.includes(a.id)));
-      for (const apt of uffApts) {
-        try {
-          const res = await fetch(`/api/appuntamenti/${apt.id}`, { method: 'DELETE' });
-          if (!res.ok) throw new Error();
-        } catch {
-          await loadData();
-          alert('Errore durante lo sblocco');
-          return;
-        }
+      setAppointments(prev => prev.filter(a => !removedIds.has(a.id)));
+      try {
+        const responses = await Promise.all(
+          uffApts.map(apt => fetch(`/api/appuntamenti/${apt.id}`, { method: 'DELETE' }))
+        );
+        if (responses.some(r => !r.ok)) throw new Error();
+      } catch {
+        await loadData();
+        alert('Errore durante lo sblocco');
       }
     } else {
       const motivo   = window.prompt('Motivo chiusura (es. Ferie, Formazione, ...):') ?? '';
@@ -321,7 +384,7 @@ export function useCalendarData(agendaId: string = '730') {
         alert('Errore durante il blocco');
       }
     }
-  }, [selectedSedeId, appointments, getUffChiusoApts, markLocalMutation, getTimeSlotsForDay, getEndTimeSlotsForDay, loadData]);
+  }, [selectedSedeId, appointmentsByDayPerson, markLocalMutation, getTimeSlotsForDay, getEndTimeSlotsForDay, loadData]);
 
   const handleDrop = useCallback(async (
     date: string,
@@ -406,9 +469,11 @@ export function useCalendarData(agendaId: string = '730') {
     sedePersone,
     personeMap,
     appointmentsByDayPerson,
+    appointmentsByDate,
     realtimeFlash,
     sediRef,
     markLocalMutation,
+    ensureDateRangeLoaded,
     getTimeSlotsForDay,
     getEndTimeSlotsForDay,
     isDayClosedForSede,

@@ -61,9 +61,32 @@ export default function CalendarHeader({
   onSelectSearchResult,
 }: CalendarHeaderProps) {
   const [searchQuery, setSearchQuery] = useState('');
+  const [serverSearchResults, setServerSearchResults] = useState<Appuntamento[]>([]);
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const searchContainerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (q.length < 2) {
+      setServerSearchResults([]);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/appuntamenti?q=${encodeURIComponent(q)}`, { signal: controller.signal });
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data)) setServerSearchResults(data);
+        }
+      } catch { /* aborted or network */ }
+    }, 220);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [searchQuery]);
 
   // Chiusura dropdown se si clicca fuori
   useEffect(() => {
@@ -92,25 +115,34 @@ export default function CalendarHeader({
     return () => window.removeEventListener('keydown', handleGlobalKeyDown);
   }, [searchQuery]);
 
-  // Risultati ricerca per Agenda 730
+  // Risultati ricerca per Agenda 730 (locali + server)
   const searchResults = useMemo(() => {
-    if (!appointments || !searchQuery.trim()) return [];
+    if (!searchQuery.trim()) return [];
     const q = searchQuery.toLowerCase().trim();
     const seen = new Set<string>();
     const out: Appuntamento[] = [];
 
-    for (const a of appointments) {
-      if ((a.cliente ?? '').trim().toUpperCase() === 'UFF CHIUSO') continue;
-      const personaNome = personeMap.get(a.persona_id)?.nome.toLowerCase() ?? '';
-      const match =
-        (a.cliente ?? '').toLowerCase().includes(q) ||
-        (a.note?.toLowerCase().includes(q)) ||
-        a.persona_id.toLowerCase().includes(q) ||
-        personaNome.includes(q) ||
-        a.data.includes(q) ||
-        a.sede_id.toLowerCase().includes(q);
+    if (appointments) {
+      for (const a of appointments) {
+        if ((a.cliente ?? '').trim().toUpperCase() === 'UFF CHIUSO') continue;
+        const personaNome = personeMap.get(a.persona_id)?.nome.toLowerCase() ?? '';
+        const match =
+          (a.cliente ?? '').toLowerCase().includes(q) ||
+          (a.note?.toLowerCase().includes(q)) ||
+          a.persona_id.toLowerCase().includes(q) ||
+          personaNome.includes(q) ||
+          a.data.includes(q) ||
+          a.sede_id.toLowerCase().includes(q);
 
-      if (match && !seen.has(a.id)) {
+        if (match && !seen.has(a.id)) {
+          seen.add(a.id);
+          out.push(a);
+        }
+      }
+    }
+
+    for (const a of serverSearchResults) {
+      if (!seen.has(a.id)) {
         seen.add(a.id);
         out.push(a);
       }
@@ -118,7 +150,7 @@ export default function CalendarHeader({
 
     out.sort((a, b) => b.data.localeCompare(a.data));
     return out.slice(0, 30);
-  }, [searchQuery, appointments, personeMap]);
+  }, [searchQuery, appointments, personeMap, serverSearchResults]);
 
   const handleSelectAppointment = (apt: Appuntamento) => {
     if (onSelectSearchResult) {

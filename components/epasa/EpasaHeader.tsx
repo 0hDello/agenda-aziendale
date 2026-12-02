@@ -60,9 +60,32 @@ export default function EpasaHeader({
   onSelectSearchResult,
 }: EpasaHeaderProps) {
   const [searchQuery, setSearchQuery] = useState('');
+  const [serverSearchResults, setServerSearchResults] = useState<Appointment[]>([]);
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const searchContainerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (q.length < 2) {
+      setServerSearchResults([]);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/epasa/appuntamenti?q=${encodeURIComponent(q)}`, { signal: controller.signal });
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data)) setServerSearchResults(data);
+        }
+      } catch { /* aborted or network */ }
+    }, 220);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [searchQuery]);
 
   // Chiusura dropdown se si clicca fuori
   useEffect(() => {
@@ -91,22 +114,32 @@ export default function EpasaHeader({
     return () => window.removeEventListener('keydown', handleGlobalKeyDown);
   }, [searchQuery]);
 
-  // Risultati ricerca
+  // Risultati ricerca (unisci locali + server per coprire tutto lo storico)
   const searchResults = useMemo(() => {
-    if (!allAppointments || !searchQuery.trim()) return [];
+    if (!searchQuery.trim()) return [];
     const q = searchQuery.toLowerCase().trim();
-    const results = allAppointments.filter(
-      a =>
-        a.cliente.trim().toUpperCase() !== 'UFF CHIUSO' &&
-        (a.cliente.toLowerCase().includes(q) ||
-          (a.note?.toLowerCase().includes(q)) ||
-          a.operatore_id.toLowerCase().includes(q) ||
-          a.data.includes(q) ||
-          a.sede_id.toLowerCase().includes(q))
-    );
+    const byId = new Map<string, Appointment>();
+    if (allAppointments) {
+      for (const a of allAppointments) {
+        if (
+          a.cliente.trim().toUpperCase() !== 'UFF CHIUSO' &&
+          (a.cliente.toLowerCase().includes(q) ||
+            (a.note?.toLowerCase().includes(q)) ||
+            a.operatore_id.toLowerCase().includes(q) ||
+            a.data.includes(q) ||
+            a.sede_id.toLowerCase().includes(q))
+        ) {
+          byId.set(a.id, a);
+        }
+      }
+    }
+    for (const a of serverSearchResults) {
+      if (!byId.has(a.id)) byId.set(a.id, a);
+    }
+    const results = Array.from(byId.values());
     results.sort((a, b) => b.data.localeCompare(a.data));
     return results.slice(0, 30);
-  }, [searchQuery, allAppointments]);
+  }, [searchQuery, allAppointments, serverSearchResults]);
 
   const handleSelectAppointment = (apt: Appointment) => {
     if (onSelectSearchResult) {

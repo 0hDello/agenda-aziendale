@@ -9,16 +9,33 @@ export async function GET(request: Request) {
     const { searchParams } = new URL(request.url);
     const mese = searchParams.get('mese');
     const anno = searchParams.get('anno');
+    const from = searchParams.get('from');
+    const to = searchParams.get('to');
+    const q = searchParams.get('q')?.trim();
 
     let sql = 'SELECT * FROM appuntamenti';
     const params: any[] = [];
 
-    if (mese && anno) {
-      sql += ` WHERE EXTRACT(MONTH FROM data::date) = $1 AND EXTRACT(YEAR FROM data::date) = $2`;
-      params.push(parseInt(mese), parseInt(anno));
+    if (q) {
+      sql += ` WHERE UPPER(TRIM(COALESCE(cliente, ''))) <> 'UFF CHIUSO' AND (
+        COALESCE(cliente, '') ILIKE $1 OR COALESCE(note, '') ILIKE $1 OR data::text ILIKE $1
+      ) ORDER BY data DESC, ora_inizio ASC LIMIT 50`;
+      params.push(`%${q}%`);
+    } else if (from && to) {
+      sql += ' WHERE data >= $1 AND data <= $2 ORDER BY data, ora_inizio';
+      params.push(from, to);
+    } else if (mese && anno) {
+      const m = parseInt(mese, 10);
+      const y = parseInt(anno, 10);
+      const start = `${y}-${String(m).padStart(2, '0')}-01`;
+      const nextY = m === 12 ? y + 1 : y;
+      const nextM = m === 12 ? 1 : m + 1;
+      const end = `${nextY}-${String(nextM).padStart(2, '0')}-01`;
+      sql += ` WHERE data >= $1 AND data < $2 ORDER BY data, ora_inizio`;
+      params.push(start, end);
+    } else {
+      sql += ' ORDER BY data, ora_inizio';
     }
-
-    sql += ' ORDER BY data, ora_inizio';
 
     const result = await query(sql, params);
 

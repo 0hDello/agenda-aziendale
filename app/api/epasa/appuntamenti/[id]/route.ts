@@ -69,12 +69,14 @@ export async function PUT(
 
     broadcastEpasaUpdate('update', { action: 'update' });
 
-    await logActivity({
-      source: 'EPASA',
-      action: 'UPDATE',
-      descrizione: `Modificato appuntamento: ${cliente} — ${sede_id?.toUpperCase()} / ${operatore_id} — ${data} ${ora}`,
-      dettagli: normalized,
-    });
+    if ((cliente ?? '').trim().toUpperCase() !== 'UFF CHIUSO') {
+      logActivity({
+        source: 'EPASA',
+        action: 'UPDATE',
+        descrizione: `Modificato appuntamento: ${cliente} — ${sede_id?.toUpperCase()} / ${operatore_id} — ${data} ${ora}`,
+        dettagli: normalized,
+      }).catch(() => {});
+    }
 
     return NextResponse.json(normalized);
   } catch (error) {
@@ -100,12 +102,14 @@ export async function DELETE(
     const apt = result.rows[0];
     broadcastEpasaUpdate('update', { action: 'delete' });
 
-    await logActivity({
-      source: 'EPASA',
-      action: 'DELETE',
-      descrizione: `Eliminato appuntamento: ${apt.cliente} — ${apt.sede_id?.toUpperCase()} / ${apt.operatore_id} — ${apt.data}`,
-      dettagli: apt,
-    });
+    if ((apt.cliente ?? '').trim().toUpperCase() !== 'UFF CHIUSO') {
+      logActivity({
+        source: 'EPASA',
+        action: 'DELETE',
+        descrizione: `Eliminato appuntamento: ${apt.cliente} — ${apt.sede_id?.toUpperCase()} / ${apt.operatore_id} — ${apt.data}`,
+        dettagli: apt,
+      }).catch(() => {});
+    }
 
     return NextResponse.json({ success: true });
   } catch (error) {

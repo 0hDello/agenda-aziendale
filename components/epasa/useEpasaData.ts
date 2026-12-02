@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { format, isWeekend, addDays, getDay } from 'date-fns';
+import { format, isWeekend, addDays, subDays, getDay } from 'date-fns';
 import {
   Sede,
   Operatore,
@@ -38,6 +38,8 @@ export function useEpasaData() {
   const sediRef            = useRef<Sede[]>([]);
   const sseReloadTimerRef  = useRef<NodeJS.Timeout | null>(null);
   const localMutationAtRef = useRef<number>(0);
+  const loadedRangeRef     = useRef<{ from: string; to: string } | null>(null);
+  const fetchingRangeRef   = useRef<boolean>(false);
 
   useEffect(() => { sediRef.current = sedi; }, [sedi]);
 
@@ -48,10 +50,15 @@ export function useEpasaData() {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
+      const today = new Date();
+      const from = format(subDays(today, 60), 'yyyy-MM-dd');
+      const to   = format(addDays(today, 210), 'yyyy-MM-dd');
+      loadedRangeRef.current = { from, to };
+
       const [sediRes, opRes, appRes, gcRes] = await Promise.all([
         fetch('/api/epasa/sedi'),
         fetch('/api/epasa/operatori'),
-        fetch('/api/epasa/appuntamenti'),
+        fetch(`/api/epasa/appuntamenti?from=${from}&to=${to}`),
         fetch('/api/epasa/giorni-chiusi'),
       ]);
       const [sediData, opData, appData, gcData] = await Promise.all([
@@ -68,6 +75,42 @@ export function useEpasaData() {
       console.error('Errore caricamento dati:', e);
     } finally {
       setLoading(false);
+    }
+  }, []);
+
+  const ensureDateRangeLoaded = useCallback(async (minDate: Date, maxDate: Date) => {
+    const range = loadedRangeRef.current;
+    if (!range || fetchingRangeRef.current) return;
+    const minStr = format(minDate, 'yyyy-MM-dd');
+    const maxStr = format(maxDate, 'yyyy-MM-dd');
+    if (minStr >= range.from && maxStr <= range.to) return;
+
+    const newFrom = minStr < range.from ? format(subDays(minDate, 60), 'yyyy-MM-dd') : range.from;
+    const newTo   = maxStr > range.to   ? format(addDays(maxDate, 90), 'yyyy-MM-dd') : range.to;
+
+    fetchingRangeRef.current = true;
+    try {
+      const fetches: Promise<Appointment[]>[] = [];
+      if (newFrom < range.from) {
+        fetches.push(fetch(`/api/epasa/appuntamenti?from=${newFrom}&to=${range.from}`).then(r => r.json()));
+      }
+      if (newTo > range.to) {
+        fetches.push(fetch(`/api/epasa/appuntamenti?from=${range.to}&to=${newTo}`).then(r => r.json()));
+      }
+      const chunks = await Promise.all(fetches);
+      loadedRangeRef.current = { from: newFrom, to: newTo };
+      const incoming = chunks.flat().filter(Boolean);
+      if (incoming.length > 0) {
+        setAllAppointments(prev => {
+          const map = new Map<string, Appointment>();
+          for (const a of prev) map.set(a.id, a);
+          for (const a of incoming) map.set(a.id, a);
+          return Array.from(map.values());
+        });
+      }
+    } catch { /* ignore */ }
+    finally {
+      fetchingRangeRef.current = false;
     }
   }, []);
 
@@ -91,8 +134,12 @@ export function useEpasaData() {
       if (sseReloadTimerRef.current) clearTimeout(sseReloadTimerRef.current);
       sseReloadTimerRef.current = setTimeout(async () => {
         try {
+          const range = loadedRangeRef.current;
+          const appUrl = range
+            ? `/api/epasa/appuntamenti?from=${range.from}&to=${range.to}`
+            : '/api/epasa/appuntamenti';
           const [appRes, gcRes] = await Promise.all([
-            fetch('/api/epasa/appuntamenti'),
+            fetch(appUrl),
             fetch('/api/epasa/giorni-chiusi'),
           ]);
           const [appData, gcData] = await Promise.all([appRes.json(), gcRes.json()]);
@@ -135,53 +182,95 @@ export function useEpasaData() {
     return false;
   }, []);
 
-  const isGiornoChiuso = useCallback((dateStr: string, operatoreId: string) => {
-    return giorniChiusi.some(g => g.data === dateStr && (g.operatore_id === null || g.operatore_id === operatoreId));
+  const giorniChiusiSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const g of giorniChiusi) {
+      set.add(`${g.data}|${g.operatore_id ?? '*'}`);
+    }
+    return set;
   }, [giorniChiusi]);
 
+  const isGiornoChiuso = useCallback((dateStr: string, operatoreId: string) => {
+    return giorniChiusiSet.has(`${dateStr}|*`) || giorniChiusiSet.has(`${dateStr}|${operatoreId}`);
+  }, [giorniChiusiSet]);
+
+  // Pre-indicizzazione O(1) per la sede selezionata
+  const prevByDateRef = useRef<Map<string, Appointment[]>>(new Map());
+  const { appointmentsBySlot, appointmentsByDayOp, appointmentsByDate } = useMemo(() => {
+    const bySlot = new Map<string, Appointment[]>();
+    const byDayOp = new Map<string, Appointment[]>();
+    const byDateRaw = new Map<string, Appointment[]>();
+    const sedeId = selectedSede?.id;
+    if (sedeId) {
+      for (const a of allAppointments) {
+        if (a.sede_id !== sedeId) continue;
+
+        const slotKey = `${a.data}|${a.operatore_id}|${a.ora}`;
+        const slotArr = bySlot.get(slotKey);
+        if (slotArr) slotArr.push(a);
+        else bySlot.set(slotKey, [a]);
+
+        const dayOpKey = `${a.data}|${a.operatore_id}`;
+        const dayOpArr = byDayOp.get(dayOpKey);
+        if (dayOpArr) dayOpArr.push(a);
+        else byDayOp.set(dayOpKey, [a]);
+
+        const dateArr = byDateRaw.get(a.data);
+        if (dateArr) dateArr.push(a);
+        else byDateRaw.set(a.data, [a]);
+      }
+    }
+
+    // Preserva i riferimenti agli array per le date non modificate (per React.memo su EpasaDayBlock)
+    const byDate = new Map<string, Appointment[]>();
+    const prevMap = prevByDateRef.current;
+    byDateRaw.forEach((arr, dateKey) => {
+      const prevArr = prevMap.get(dateKey);
+      if (prevArr && prevArr.length === arr.length && prevArr.every((item, idx) => item === arr[idx])) {
+        byDate.set(dateKey, prevArr);
+      } else {
+        byDate.set(dateKey, arr);
+      }
+    });
+    prevByDateRef.current = byDate;
+
+    return { appointmentsBySlot: bySlot, appointmentsByDayOp: byDayOp, appointmentsByDate: byDate };
+  }, [allAppointments, selectedSede]);
+
   const getUffChiusoApts = useCallback((dateStr: string, time: string, operatoreId: string): Appointment[] => {
-    if (!selectedSede) return [];
-    return allAppointments.filter(
-      a => a.sede_id === selectedSede.id &&
-           a.data === dateStr &&
-           a.ora === time &&
-           a.operatore_id === operatoreId &&
-           a.cliente.trim().toUpperCase() === 'UFF CHIUSO'
-    );
-  }, [selectedSede, allAppointments]);
+    const s = appointmentsBySlot.get(`${dateStr}|${operatoreId}|${time}`);
+    if (!s || s.length === 0) return [];
+    return s.filter(a => a.cliente.trim().toUpperCase() === 'UFF CHIUSO');
+  }, [appointmentsBySlot]);
 
   const isUffChiusoSlot = useCallback((dateStr: string, time: string, operatoreId: string): boolean => {
-    if (!selectedSede) return false;
-    const s = allAppointments.filter(
-      a => a.sede_id === selectedSede.id &&
-           a.data === dateStr &&
-           a.ora === time &&
-           a.operatore_id === operatoreId
-    );
-    return s.length > 0 && s.every(a => a.cliente.trim().toUpperCase() === 'UFF CHIUSO');
-  }, [selectedSede, allAppointments]);
+    const s = appointmentsBySlot.get(`${dateStr}|${operatoreId}|${time}`);
+    return !!s && s.length > 0 && s.every(a => a.cliente.trim().toUpperCase() === 'UFF CHIUSO');
+  }, [appointmentsBySlot]);
 
   const getRealAppointmentsCount = useCallback((dateStr: string, operatoreId: string) => {
-    if (!selectedSede) return 0;
-    return allAppointments.filter(
-      a => a.sede_id === selectedSede.id &&
-           a.data === dateStr &&
-           a.operatore_id === operatoreId &&
-           a.cliente.trim().toUpperCase() !== 'UFF CHIUSO'
-    ).length;
-  }, [selectedSede, allAppointments]);
+    const dayApts = appointmentsByDayOp.get(`${dateStr}|${operatoreId}`);
+    if (!dayApts) return 0;
+    let count = 0;
+    for (const a of dayApts) {
+      if (a.cliente.trim().toUpperCase() !== 'UFF CHIUSO') count++;
+    }
+    return count;
+  }, [appointmentsByDayOp]);
 
   const getUffChiusoSlotsCount = useCallback((dateStr: string, operatoreId: string) => {
     if (!selectedSede) return 0;
-    return getTimeSlotsForSede(selectedSede.id, dateStr).filter(t => isUffChiusoSlot(dateStr, t, operatoreId)).length;
+    const slots = getTimeSlotsForSede(selectedSede.id, dateStr);
+    let count = 0;
+    for (const t of slots) {
+      if (isUffChiusoSlot(dateStr, t, operatoreId)) count++;
+    }
+    return count;
   }, [selectedSede, isUffChiusoSlot]);
 
   const getAppointmentsForSlot = useCallback((date: string, time: string, operator: string) => {
-    if (!selectedSede) return [];
-    return allAppointments.filter(
-      a => a.sede_id === selectedSede.id && a.data === date && a.ora === time && a.operatore_id === operator
-    );
-  }, [selectedSede, allAppointments]);
+    return appointmentsBySlot.get(`${date}|${operator}|${time}`) ?? [];
+  }, [appointmentsBySlot]);
 
   const getDayAvailability = useCallback((date: string, operator: string): DayAvailability => {
     if (!selectedSede) return 'free';
@@ -295,29 +384,23 @@ export function useEpasaData() {
 
   const handleEditModeSlotClick = useCallback(async (dateStr: string, time: string, operator: string) => {
     if (!selectedSede) return;
-    const realApts = allAppointments.filter(
-      a => a.sede_id === selectedSede.id &&
-           a.data === dateStr &&
-           a.ora === time &&
-           a.operatore_id === operator &&
-           a.cliente.trim().toUpperCase() !== 'UFF CHIUSO'
-    );
+    const slotApts = appointmentsBySlot.get(`${dateStr}|${operator}|${time}`) ?? [];
+    const realApts = slotApts.filter(a => a.cliente.trim().toUpperCase() !== 'UFF CHIUSO');
     if (realApts.length > 0) return;
 
-    const uffApts = getUffChiusoApts(dateStr, time, operator);
+    const uffApts = slotApts.filter(a => a.cliente.trim().toUpperCase() === 'UFF CHIUSO');
     if (uffApts.length > 0) {
-      const removedIds = uffApts.map(a => a.id);
+      const removedIds = new Set(uffApts.map(a => a.id));
       markLocalMutation();
-      setAllAppointments(prev => prev.filter(a => !removedIds.includes(a.id)));
-      for (const apt of uffApts) {
-        try {
-          const res = await fetch(`/api/epasa/appuntamenti/${apt.id}`, { method: 'DELETE' });
-          if (!res.ok) throw new Error();
-        } catch {
-          await loadData();
-          alert('Errore durante lo sblocco');
-          return;
-        }
+      setAllAppointments(prev => prev.filter(a => !removedIds.has(a.id)));
+      try {
+        const responses = await Promise.all(
+          uffApts.map(apt => fetch(`/api/epasa/appuntamenti/${apt.id}`, { method: 'DELETE' }))
+        );
+        if (responses.some(r => !r.ok)) throw new Error();
+      } catch {
+        await loadData();
+        alert('Errore durante lo sblocco');
       }
     } else {
       const motivo = window.prompt('Motivo chiusura (es. Ferie, Formazione, ...):') ?? '';
@@ -358,7 +441,7 @@ export function useEpasaData() {
         alert('Errore durante il blocco');
       }
     }
-  }, [selectedSede, allAppointments, getUffChiusoApts, markLocalMutation, loadData]);
+  }, [selectedSede, appointmentsBySlot, markLocalMutation, loadData]);
 
   return {
     sedi,
@@ -367,6 +450,7 @@ export function useEpasaData() {
     setSelectedSede,
     allAppointments,
     setAllAppointments,
+    appointmentsByDate,
     giorniChiusi,
     loading,
     realtimeFlash,
@@ -376,6 +460,7 @@ export function useEpasaData() {
     getTimeSlotsForSede,
     operatorsInSede,
     markLocalMutation,
+    ensureDateRangeLoaded,
     isMileceTimeBlocked,
     isLoredanaAfternoonBlocked: isLoredanaBlocked,
     isSedeOperatorDayClosed,

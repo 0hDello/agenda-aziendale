@@ -4,10 +4,30 @@ import { format } from 'date-fns';
 import { broadcastEpasaUpdate } from '@/lib/sse';
 import { logActivity } from '@/lib/log';
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
-    const result = await query('SELECT * FROM epasa_appuntamenti ORDER BY data ASC');
-    
+    const { searchParams } = new URL(request.url);
+    const from = searchParams.get('from');
+    const to = searchParams.get('to');
+    const q = searchParams.get('q')?.trim();
+
+    let sql = 'SELECT * FROM epasa_appuntamenti';
+    const params: any[] = [];
+
+    if (q) {
+      sql += ` WHERE UPPER(TRIM(cliente)) <> 'UFF CHIUSO' AND (
+        cliente ILIKE $1 OR COALESCE(note, '') ILIKE $1 OR operatore_id ILIKE $1 OR sede_id ILIKE $1 OR data::text ILIKE $1
+      ) ORDER BY data DESC, ora ASC LIMIT 50`;
+      params.push(`%${q}%`);
+    } else if (from && to) {
+      sql += ' WHERE data >= $1 AND data <= $2 ORDER BY data ASC';
+      params.push(from, to);
+    } else {
+      sql += ' ORDER BY data ASC';
+    }
+
+    const result = await query(sql, params);
+
     if (result.rows) {
       const normalized = result.rows.map(apt => ({
         ...apt,
@@ -16,7 +36,7 @@ export async function GET() {
       }));
       return NextResponse.json(normalized);
     }
-    
+
     return NextResponse.json([]);
   } catch (error) {
     console.error('Errore caricamento appuntamenti EPASA:', error);
@@ -57,12 +77,14 @@ export async function POST(request: Request) {
 
       broadcastEpasaUpdate('update', { action: 'create' });
 
-      await logActivity({
-        source: 'EPASA',
-        action: 'CREATE',
-        descrizione: `Aggiunto appuntamento: ${cliente} — ${sede_id.toUpperCase()} / ${operatore_id} — ${data} ${ora}`,
-        dettagli: normalized,
-      });
+      if (cliente.trim().toUpperCase() !== 'UFF CHIUSO') {
+        logActivity({
+          source: 'EPASA',
+          action: 'CREATE',
+          descrizione: `Aggiunto appuntamento: ${cliente} — ${sede_id.toUpperCase()} / ${operatore_id} — ${data} ${ora}`,
+          dettagli: normalized,
+        }).catch(() => {});
+      }
 
       return NextResponse.json(normalized);
     }

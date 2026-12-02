@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useRef, useDeferredValue, useCallback } from 'react';
-import { subDays, addDays, subMonths, addMonths, parseISO } from 'date-fns';
+import { subDays, addDays, subMonths, addMonths, parseISO, startOfMonth, endOfMonth } from 'date-fns';
 import { Appuntamento } from '@/lib/types';
 import AppointmentModal, { AppointmentModalHandle } from './AppointmentModal';
 import { MIN_DATE } from './calendar/types';
@@ -41,25 +41,37 @@ export default function Calendar({ agendaId = '730' }: CalendarProps) {
     };
   }, []);
 
-  // Cross-cell appointment hover styling
+  // Carica on-demand i mesi mancanti quando l'utente scorre o naviga fuori finestra
   useEffect(() => {
-    const getCell = (e: Event) => (e.target instanceof Element ? e.target.closest('[data-appointment-id]') : null);
+    if (scroll.viewMode === 'daily' && scroll.visibleDays.length > 0) {
+      data.ensureDateRangeLoaded(scroll.visibleDays[0], scroll.visibleDays[scroll.visibleDays.length - 1]);
+    } else if (scroll.viewMode === 'monthly') {
+      data.ensureDateRangeLoaded(startOfMonth(scroll.selectedDate), endOfMonth(scroll.selectedDate));
+    }
+  }, [scroll.viewMode, scroll.visibleDays, scroll.selectedDate, data.ensureDateRangeLoaded]);
+
+  // Cross-cell appointment hover styling (ottimizzato per evitare querySelectorAll ripetute)
+  useEffect(() => {
+    let activeId: string | null = null;
+    const getCellId = (e: Event) => {
+      const cell = e.target instanceof Element ? e.target.closest('[data-appointment-id]') : null;
+      return cell ? cell.getAttribute('data-appointment-id') : null;
+    };
     const handleMouseEnter = (e: Event) => {
-      const cell = getCell(e);
-      if (cell) {
-        const id = cell.getAttribute('data-appointment-id');
-        if (id) {
-          document.querySelectorAll<HTMLElement>(`[data-appointment-id="${id}"]`).forEach(el => el.classList.add('appointment-hover'));
+      const id = getCellId(e);
+      if (id && id !== activeId) {
+        if (activeId) {
+          document.querySelectorAll<HTMLElement>(`[data-appointment-id="${activeId}"]`).forEach(el => el.classList.remove('appointment-hover'));
         }
+        activeId = id;
+        document.querySelectorAll<HTMLElement>(`[data-appointment-id="${id}"]`).forEach(el => el.classList.add('appointment-hover'));
       }
     };
     const handleMouseLeave = (e: Event) => {
-      const cell = getCell(e);
-      if (cell) {
-        const id = cell.getAttribute('data-appointment-id');
-        if (id) {
-          document.querySelectorAll<HTMLElement>(`[data-appointment-id="${id}"]`).forEach(el => el.classList.remove('appointment-hover'));
-        }
+      const id = getCellId(e);
+      if (id && id === activeId) {
+        activeId = null;
+        document.querySelectorAll<HTMLElement>(`[data-appointment-id="${id}"]`).forEach(el => el.classList.remove('appointment-hover'));
       }
     };
     document.addEventListener('mouseenter', handleMouseEnter, true);
@@ -184,6 +196,7 @@ export default function Calendar({ agendaId = '730' }: CalendarProps) {
             getUffChiusoApts={data.getUffChiusoApts}
             getAppointmentsForSlot={data.getAppointmentsForSlot}
             appointmentsByDayPerson={data.appointmentsByDayPerson}
+            appointmentsByDate={data.appointmentsByDate}
             isBorgoSede={data.isBorgoSede}
             deferredEditMode={deferredEditMode}
             highlightedAppointmentId={highlightedAppointmentId}
